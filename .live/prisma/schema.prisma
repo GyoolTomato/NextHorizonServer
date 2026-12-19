@@ -63,10 +63,11 @@ model PlayerStageClear {
   id                   Int     @id @default(autoincrement())
   userId               Int
   stageKey             Int
-  isCond1              Boolean @default(false)
-  isCond2              Boolean @default(false)
-  isCond3              Boolean @default(false)
+  isAvailable          Boolean @default(false)
+  lastRound            Int     @default(0)
+  killCount            Int     @default(0)
   clearCount           Int     @default(0)
+  lastPlayedAt         DateTime?
   user                 User    @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([userId, stageKey])

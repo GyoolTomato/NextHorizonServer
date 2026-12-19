@@ -8,6 +8,7 @@ const { PrismaClient } = require("@prisma/client");
 const { PrismaBetterSqlite3 } = require("@prisma/adapter-better-sqlite3");
 const { initializeApp } = require("firebase-admin/app");
 const { getAuth } = require("firebase-admin/auth");
+const stageClearLayout = require("./stage-clear-schema");
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
@@ -67,6 +68,7 @@ function audit(req, action, fields = {}) {
 
 app.use((req, res, next) => {
   const startedAt = process.hrtime.bigint();
+  req.receivedAt = new Date();
   let requestLogged = false;
   req.requestId = randomUUID();
   res.setHeader("X-Request-Id", req.requestId);
@@ -148,17 +150,6 @@ function toPlayerInfoDto(user) {
   };
 }
 
-function toStageClearDto(stageClear) {
-  const starCount = stageClear.isCond3
-    ? 3
-    : stageClear.isCond2 ? 2 : stageClear.isCond1 ? 1 : 0;
-
-  return {
-    stageKey: stageClear.stageKey,
-    starCount,
-  };
-}
-
 function toUserDto(user) {
   return {
     playerInfo: toPlayerInfoDto(user),
@@ -167,7 +158,7 @@ function toUserDto(user) {
     armors: user.armors || [],
     weapons: user.weapons || [],
     missions: user.missions || [],
-    stageClears: (user.stageClears || []).map(toStageClearDto),
+    stageClears: user.stageClears || [],
   };
 }
 
@@ -301,7 +292,7 @@ async function getPlayerData(userId) {
     }),
     prisma.playerStageClear.findMany({
       where: { userId },
-      select: { stageKey: true, isCond1: true, isCond2: true, isCond3: true },
+      select: { stageKey: true, isAvailable: true, lastRound: true, killCount: true, clearCount: true, lastPlayedAt: true },
       orderBy: { stageKey: "asc" },
     }),
   ]);
@@ -1459,15 +1450,18 @@ app.post("/api/stage/clear", async (req, res, next) => {
   try {
     const userId = Number(req.body?.userId);
     const stageKey = Number(req.body?.stageKey);
-    const remainingTime = Number(req.body?.remainingTime);
+    const { lastRound, killCount } = req.body ?? {};
     if (!Number.isSafeInteger(userId) || userId <= 0) {
       return res.status(400).json({ error: "valid userId required" });
     }
     if (!Number.isSafeInteger(stageKey) || stageKey <= 0) {
       return res.status(400).json({ error: "valid stageKey required" });
     }
-    if (!Number.isSafeInteger(remainingTime) || remainingTime < 0) {
-      return res.status(400).json({ error: "remainingTime must be a non-negative integer" });
+    if (!Number.isInteger(lastRound) || lastRound < 0 || lastRound > 2147483647) {
+      return res.status(400).json({ error: "lastRound must be a non-negative 32-bit integer" });
+    }
+    if (!Number.isInteger(killCount) || killCount < 0 || killCount > 2147483647) {
+      return res.status(400).json({ error: "killCount must be a non-negative 32-bit integer" });
     }
     const result = await prisma.$transaction(async (tx) => {
       const stageRows = await tx.$queryRawUnsafe(
@@ -1543,24 +1537,6 @@ app.post("/api/stage/clear", async (req, res, next) => {
       await validateEquipmentKeys("_105_Armors", armorKeys);
       await validateEquipmentKeys("_106_Weapons", weaponKeys);
 
-      const timeRows = await tx.$queryRawUnsafe(
-        'SELECT "key", "value_int" FROM "_100_CommonValues" WHERE "key" IN (?, ?)',
-        1000013,
-        1000014
-      );
-      const times = new Map(timeRows.map(row => [Number(row.key), Number(row.value_int)]));
-      const fastClearTime = times.get(1000013);
-      const veryFastClearTime = times.get(1000014);
-      if (!Number.isSafeInteger(fastClearTime) || fastClearTime < 0) {
-        throw Object.assign(new Error("invalid 1000013 value_int in _100_CommonValues"), { statusCode: 500 });
-      }
-      if (!Number.isSafeInteger(veryFastClearTime) || veryFastClearTime < fastClearTime) {
-        throw Object.assign(new Error("invalid 1000014 value_int in _100_CommonValues"), { statusCode: 500 });
-      }
-      const starCount = remainingTime >= veryFastClearTime
-        ? 3
-        : remainingTime >= fastClearTime ? 2 : 1;
-
       const itemRewards = [
         { itemKey: 1010001, quantity: crystalCount },
         { itemKey: 1010002, quantity: goldCount },
@@ -1605,31 +1581,34 @@ app.post("/api/stage/clear", async (req, res, next) => {
           userId, weaponKey, level: 1, exp: 0,
         }));
       }
-      await tx.playerStageClear.upsert({
+      const stageClear = await tx.playerStageClear.upsert({
         where: { userId_stageKey: { userId, stageKey } },
         create: {
           userId,
           stageKey,
-          isCond1: true,
-          isCond2: starCount >= 2,
-          isCond3: starCount >= 3,
+          isAvailable: true,
+          lastRound,
+          killCount,
           clearCount: 1,
+          lastPlayedAt: req.receivedAt,
         },
         update: {
-          isCond1: true,
-          ...(starCount >= 2 ? { isCond2: true } : {}),
-          ...(starCount >= 3 ? { isCond3: true } : {}),
+          lastRound,
+          killCount,
           clearCount: { increment: 1 },
+          lastPlayedAt: req.receivedAt,
         },
+        select: { stageKey: true, isAvailable: true, lastRound: true, killCount: true, clearCount: true, lastPlayedAt: true },
       });
-      return { stageKey, starCount, rewards: itemRewards, armors, weapons };
+      return { stageClear, rewards: itemRewards, armors, weapons };
     });
 
     audit(req, "STAGE_REWARDS_GRANTED", {
       userId,
       stageKey,
-      remainingTime,
-      starCount: result.starCount,
+      lastRound,
+      killCount,
+      clearCount: result.stageClear.clearCount,
       rewards: result.rewards,
       armorCount: result.armors.length,
       weaponCount: result.weapons.length,
@@ -2093,6 +2072,14 @@ async function start() {
       migration: playerStageClearCountMigration,
     });
   }
+  await prisma.$transaction(async (tx) => {
+    const columns = await tx.$queryRawUnsafe('PRAGMA table_info("PlayerStageClear")');
+    if (stageClearLayout.needsMigration(columns)) {
+      for (const statement of stageClearLayout.statements) {
+        await tx.$executeRawUnsafe(statement);
+      }
+    }
+  });
   const equipmentSubStats = await applyPlayerEquipmentSubStatsMigration();
   if (equipmentSubStats.applied) {
     writeLog("info", "server_migration_applied", {
